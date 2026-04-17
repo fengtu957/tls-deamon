@@ -1,4 +1,4 @@
-FROM registry.cn-chengdu.aliyuncs.com/fengtu/go:1.24.10-alpine AS builder
+FROM registry.cn-chengdu.aliyuncs.com/fengtu/go:1.24.13-alpine AS builder
 
 WORKDIR /src
 
