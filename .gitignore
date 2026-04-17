@@ -1,0 +1,4 @@
+config.yaml
+.gocache
+.DS_Store
+.gomodcache

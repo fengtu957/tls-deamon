@@ -1,0 +1,42 @@
+state_dir: ./state
+renew_check_interval: 12h
+renew_before: 720h
+
+dashboard:
+  listen_addr: "127.0.0.1:8080"
+
+acme:
+  email: ops@example.com
+  environment: staging
+  propagation_wait: 10s
+  certificate_key_type: rsa2048
+
+alidns:
+  access_key: your-aliyun-ak
+  secret_key: your-aliyun-sk
+  endpoint: https://alidns.aliyuncs.com
+  zone_name: example.com
+  line: default
+  ttl: 600
+  timeout: 30s
+
+qiniu:
+  access_key: your-qiniu-ak
+  secret_key: your-qiniu-sk
+  cert_api_base: https://fusion.qiniuapi.com
+  domain_api_base: https://api.qiniu.com
+  timeout: 30s
+
+jobs:
+  - name: kodo-assets
+    certificate_name: kodo-assets
+    domains:
+      - assets.example.com
+    qiniu_domain: assets.example.com
+    renew_before: 720h
+    https:
+      force_https: true
+      http2_enable: true
+      tls_versions:
+        - tls1.2
+        - tls1.3
