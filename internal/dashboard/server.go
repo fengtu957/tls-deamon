@@ -1,15 +1,20 @@
 package dashboard
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fengtu957/tls-deamon/internal/acme"
@@ -18,11 +23,19 @@ import (
 	"github.com/fengtu957/tls-deamon/internal/state"
 )
 
+const (
+	dashboardUserEnv       = "TLS_DAEMON_DASHBOARD_USERNAME"
+	dashboardPasswordEnv   = "TLS_DAEMON_DASHBOARD_PASSWORD"
+	dashboardSessionCookie = "tls_daemon_dashboard_session"
+	dashboardSessionTTL    = 24 * time.Hour
+)
+
 type Server struct {
 	cfg        *config.Config
 	service    *runner.Service
 	state      *state.Manager
 	httpServer *http.Server
+	auth       *dashboardAuth
 }
 
 type payload struct {
@@ -88,11 +101,24 @@ type deployCard struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
+type dashboardAuth struct {
+	username string
+	password string
+	sessions map[string]time.Time
+	mu       sync.Mutex
+}
+
+type loginPage struct {
+	Error string
+	Next  string
+}
+
 func NewServer(cfg *config.Config, service *runner.Service, stateManager *state.Manager) *Server {
 	return &Server{
 		cfg:     cfg,
 		service: service,
 		state:   stateManager,
+		auth:    loadDashboardAuthFromEnv(),
 	}
 }
 
@@ -104,6 +130,8 @@ func (s *Server) Start() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.serveHome)
+	mux.HandleFunc("/login", s.serveLogin)
+	mux.HandleFunc("/logout", s.serveLogout)
 	mux.HandleFunc("/api/status", s.serveAPI)
 	mux.HandleFunc("/healthz", s.serveHealth)
 
@@ -131,6 +159,9 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if !s.requireAuth(w, r) {
+		return
+	}
 
 	page, err := s.snapshot()
 	if err != nil {
@@ -150,6 +181,9 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAPIAuth(w, r) {
+		return
+	}
 
 	page, err := s.snapshot()
 	if err != nil {
@@ -166,6 +200,195 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte("ok\n"))
+}
+
+func (s *Server) serveLogin(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		if s.isAuthenticated(r) {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		s.renderLogin(w, loginPage{Next: sanitizeNext(r.URL.Query().Get("next"))}, http.StatusOK)
+	case http.MethodPost:
+		if err := r.ParseForm(); err != nil {
+			s.renderLogin(w, loginPage{
+				Error: "请求格式错误，请重试。",
+				Next:  sanitizeNext(r.FormValue("next")),
+			}, http.StatusBadRequest)
+			return
+		}
+		next := sanitizeNext(r.FormValue("next"))
+		if next == "" {
+			next = "/"
+		}
+		if !s.auth.match(r.FormValue("username"), r.FormValue("password")) {
+			s.renderLogin(w, loginPage{
+				Error: "账号或密码错误。",
+				Next:  next,
+			}, http.StatusUnauthorized)
+			return
+		}
+
+		token, err := s.auth.createSession()
+		if err != nil {
+			http.Error(w, "create session failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		http.SetCookie(w, s.sessionCookie(token, r.TLS != nil))
+		http.Redirect(w, r, next, http.StatusSeeOther)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) serveLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	if s.auth != nil {
+		if cookie, err := r.Cookie(dashboardSessionCookie); err == nil {
+			s.auth.deleteSession(cookie.Value)
+		}
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     dashboardSessionCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil,
+	})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
+	if s.auth == nil || s.isAuthenticated(r) {
+		return true
+	}
+	loginURL := "/login?next=" + url.QueryEscape(r.URL.RequestURI())
+	http.Redirect(w, r, loginURL, http.StatusSeeOther)
+	return false
+}
+
+func (s *Server) requireAPIAuth(w http.ResponseWriter, r *http.Request) bool {
+	if s.auth == nil || s.isAuthenticated(r) {
+		return true
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error": "authentication required",
+		"login": "/login",
+	})
+	return false
+}
+
+func (s *Server) isAuthenticated(r *http.Request) bool {
+	if s.auth == nil {
+		return true
+	}
+	cookie, err := r.Cookie(dashboardSessionCookie)
+	if err != nil {
+		return false
+	}
+	return s.auth.validSession(cookie.Value)
+}
+
+func (s *Server) sessionCookie(token string, secure bool) *http.Cookie {
+	return &http.Cookie{
+		Name:     dashboardSessionCookie,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+		Expires:  time.Now().Add(dashboardSessionTTL),
+	}
+}
+
+func (s *Server) renderLogin(w http.ResponseWriter, page loginPage, status int) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if err := loginTemplate.Execute(w, page); err != nil {
+		http.Error(w, "render login failed: "+err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func loadDashboardAuthFromEnv() *dashboardAuth {
+	username := strings.TrimSpace(os.Getenv(dashboardUserEnv))
+	password := os.Getenv(dashboardPasswordEnv)
+	if username == "" || password == "" {
+		return nil
+	}
+	return &dashboardAuth{
+		username: username,
+		password: password,
+		sessions: make(map[string]time.Time),
+	}
+}
+
+func (a *dashboardAuth) match(username, password string) bool {
+	return subtle.ConstantTimeCompare([]byte(username), []byte(a.username)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(password), []byte(a.password)) == 1
+}
+
+func (a *dashboardAuth) createSession() (string, error) {
+	tokenBytes := make([]byte, 32)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		return "", fmt.Errorf("generate session token: %w", err)
+	}
+	token := hex.EncodeToString(tokenBytes)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sessions[token] = time.Now().Add(dashboardSessionTTL)
+	return token, nil
+}
+
+func (a *dashboardAuth) validSession(token string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := time.Now()
+	for value, expiresAt := range a.sessions {
+		if now.After(expiresAt) {
+			delete(a.sessions, value)
+		}
+	}
+
+	expiresAt, ok := a.sessions[token]
+	if !ok {
+		return false
+	}
+	if now.After(expiresAt) {
+		delete(a.sessions, token)
+		return false
+	}
+	return true
+}
+
+func (a *dashboardAuth) deleteSession(token string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.sessions, token)
+}
+
+func sanitizeNext(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") {
+		return "/"
+	}
+	return value
 }
 
 func (s *Server) snapshot() (*payload, error) {
@@ -820,6 +1043,18 @@ var dashboardTemplate = template.Must(template.New("dashboard").Funcs(template.F
       color: var(--accent-deep);
     }
 
+    .logout {
+      appearance: none;
+      border: 1px solid rgba(116, 73, 33, 0.16);
+      background: rgba(255, 251, 245, 0.9);
+      color: var(--ink);
+      border-radius: 999px;
+      padding: 10px 16px;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
     @keyframes rise {
       from {
         opacity: 0;
@@ -912,6 +1147,9 @@ var dashboardTemplate = template.Must(template.New("dashboard").Funcs(template.F
           <div class="value mono">{{.NextRun}}</div>
         </article>
       </div>
+      <form action="/logout" method="post" style="margin-top:18px;">
+        <button class="logout" type="submit">退出登录</button>
+      </form>
       {{if .LastRunError}}
       <div class="note" style="margin-top:18px;">
         <strong>上次巡检错误</strong>
@@ -1008,6 +1246,147 @@ var dashboardTemplate = template.Must(template.New("dashboard").Funcs(template.F
       <strong>运维提示</strong>
       只要业务域名本身托管在阿里云 DNS，程序就会直接在对应的 ACME TXT 记录下自动写入和清理 challenge。面板本身是只读的，建议仅本机访问或放在受保护的反向代理后面。
     </section>
+  </main>
+</body>
+</html>`))
+
+var loginTemplate = template.Must(template.New("login").Parse(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 TLS 面板</title>
+  <style>
+    :root {
+      --bg: #181818;
+      --panel: rgba(32, 27, 23, 0.92);
+      --line: rgba(240, 218, 194, 0.12);
+      --ink: #f6eadf;
+      --muted: #c5a88f;
+      --accent: #ff8a3d;
+      --danger: #ff7b72;
+      --shadow: 0 30px 70px rgba(0, 0, 0, 0.34);
+      --sans: "Avenir Next", "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      --serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      color: var(--ink);
+      font-family: var(--sans);
+      background:
+        radial-gradient(circle at top, rgba(255, 138, 61, 0.18), transparent 30%),
+        linear-gradient(180deg, #1a1512, #0f0e0d);
+    }
+
+    .panel {
+      width: min(460px, 100%);
+      padding: 30px;
+      border-radius: 28px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      box-shadow: var(--shadow);
+    }
+
+    .eyebrow {
+      display: inline-block;
+      padding: 7px 11px;
+      border-radius: 999px;
+      background: rgba(255, 138, 61, 0.12);
+      color: var(--accent);
+      font-size: 0.76rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    h1 {
+      margin: 16px 0 10px;
+      font-family: var(--serif);
+      font-size: clamp(2rem, 7vw, 3.2rem);
+      line-height: 0.95;
+      letter-spacing: -0.04em;
+    }
+
+    p {
+      margin: 0;
+      line-height: 1.65;
+      color: var(--muted);
+    }
+
+    form {
+      margin-top: 24px;
+      display: grid;
+      gap: 14px;
+    }
+
+    label {
+      display: grid;
+      gap: 7px;
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+
+    input {
+      width: 100%;
+      border: 1px solid rgba(255, 234, 223, 0.12);
+      border-radius: 16px;
+      background: rgba(255, 250, 245, 0.06);
+      color: var(--ink);
+      padding: 14px 16px;
+      font: inherit;
+    }
+
+    input:focus {
+      outline: 2px solid rgba(255, 138, 61, 0.4);
+      outline-offset: 0;
+      border-color: rgba(255, 138, 61, 0.4);
+    }
+
+    button {
+      appearance: none;
+      border: 0;
+      border-radius: 999px;
+      padding: 14px 18px;
+      font: inherit;
+      font-weight: 700;
+      color: #1b130d;
+      background: linear-gradient(135deg, #ffba7b, #ff8a3d);
+      cursor: pointer;
+    }
+
+    .error {
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 123, 114, 0.2);
+      background: rgba(255, 123, 114, 0.08);
+      color: var(--danger);
+    }
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <span class="eyebrow">Protected Dashboard</span>
+    <h1>登录</h1>
+    <p>这个 TLS 面板已启用访问控制。输入环境变量中配置的账号和密码后才能查看运行状态。</p>
+    {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="{{.Next}}">
+      <label>账号
+        <input type="text" name="username" autocomplete="username" required>
+      </label>
+      <label>密码
+        <input type="password" name="password" autocomplete="current-password" required>
+      </label>
+      <button type="submit">进入面板</button>
+    </form>
   </main>
 </body>
 </html>`))

@@ -73,6 +73,15 @@ go run ./cmd/tls-daemon dashboard -config config.yaml
 http://127.0.0.1:8080/
 ```
 
+如果要给面板加登录保护，可以在启动前设置环境变量：
+
+```bash
+export TLS_DAEMON_DASHBOARD_USERNAME=admin
+export TLS_DAEMON_DASHBOARD_PASSWORD='change-this-password'
+```
+
+设置后，`/` 和 `/api/status` 都需要先登录；`/healthz` 仍保持免登录，方便探活。
+
 同时提供只读 JSON 接口：
 
 ```text
