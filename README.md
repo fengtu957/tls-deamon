@@ -82,6 +82,31 @@ export TLS_DAEMON_DASHBOARD_PASSWORD='change-this-password'
 
 设置后，`/` 和 `/api/status` 都需要先登录；`/healthz` 仍保持免登录，方便探活。
 
+## Docker
+
+构建镜像：
+
+```bash
+docker build -t tls-daemon .
+```
+
+容器运行时建议挂载配置和状态目录：
+
+```bash
+docker run --rm \
+  -p 8080:8080 \
+  -v "$(pwd)/config.yaml:/app/config.yaml:ro" \
+  -v "$(pwd)/state:/app/state" \
+  tls-daemon
+```
+
+如果你要从宿主机或其他容器访问 Dashboard，请把配置中的监听地址改成：
+
+```yaml
+dashboard:
+  listen_addr: "0.0.0.0:8080"
+```
+
 同时提供只读 JSON 接口：
 
 ```text

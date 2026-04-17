@@ -1,0 +1,6 @@
+.git
+.gocache
+.gomodcache
+Dockerfile
+config.yaml
+state
